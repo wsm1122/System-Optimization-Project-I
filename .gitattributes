@@ -1,0 +1,8 @@
+*.zip binary
+*.docx binary
+docker/bin/* binary
+docker/workloads/lua binary
+docker/workloads/sqlite3 binary
+docker/workloads/zstd binary
+docker/workloads/vm2 binary
+docker/workloads/*.fdata binary

@@ -1,0 +1,180 @@
+diff --git a/bolt/lib/Passes/ReorderAlgorithm.cpp b/bolt/lib/Passes/ReorderAlgorithm.cpp
+index eb6cfab..25b6580 100644
+--- a/bolt/lib/Passes/ReorderAlgorithm.cpp
++++ b/bolt/lib/Passes/ReorderAlgorithm.cpp
+@@ -42,6 +42,35 @@ static cl::opt<unsigned> ColdThreshold(
+ static cl::opt<bool> PrintClusters("print-clusters", cl::desc("print clusters"),
+                                    cl::Hidden, cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> JTDispatchClustering(
++    "jt-dispatch-clustering",
++    cl::desc("cluster targets of jump table dispatches to improve i-cache "
++             "locality of interpreter-style dispatch loops"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> JTDispatchClusterMaxBlocks(
++    "jt-dispatch-cluster-max-blocks",
++    cl::desc("maximum number of basic blocks in one dispatch cluster"),
++    cl::init(256), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> JTDispatchClusterMinPercent(
++    "jt-dispatch-cluster-min-percent",
++    cl::desc("only cluster dispatch tables whose dispatch block reaches this "
++             "percentage of the hottest block in the function (0-100)"),
++    cl::init(5), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> JTDispatchClusterMaxExternal(
++    "jt-dispatch-cluster-max-external",
++    cl::desc("abandon clustering when this percentage of hot edges leave "
++             "the cluster (0-100)"),
++    cl::init(20), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> JTDispatchClusterMax(
++    "jt-dispatch-cluster-max",
++    cl::desc("maximum number of hottest dispatch targets to cluster per "
++             "function (0 = no limit)"),
++    cl::init(32), cl::cat(BoltOptCategory));
++
+ cl::opt<uint32_t> RandomSeed("bolt-seed", cl::desc("seed for randomization"),
+                              cl::init(42), cl::Hidden,
+                              cl::cat(BoltOptCategory));
+@@ -553,6 +582,139 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
+   Order.reserve(BF.getLayout().block_size());
+   for (uint64_t R : Result)
+     Order.push_back(OrigOrder[R]);
++
++  if (!opts::JTDispatchClustering)
++    return;
++
++  // Cluster the targets of each jump table dispatch separately. ExtTSP can
++  // only make a single successor adjacent to the dispatch block, so the rest
++  // of the targets end up scattered across the function. Keeping every
++  // dispatch table's hot targets together restores instruction locality in
++  // interpreter-style dispatch loops.
++  struct ClusterTy {
++    BinaryBasicBlock *Dispatch;
++    BasicBlockOrder Blocks;
++  };
++  SmallVector<ClusterTy, 4> Clusters;
++  DenseSet<BinaryBasicBlock *> Claimed;
++
++  uint64_t HottestCount = 0;
++  for (BinaryBasicBlock *BB : BF.getLayout().blocks())
++    HottestCount = std::max(HottestCount, BB->getKnownExecutionCount());
++
++  for (BinaryBasicBlock *Dispatch : BF.getLayout().blocks()) {
++    if (!Dispatch->hasJumpTable())
++      continue;
++    if (HottestCount &&
++        Dispatch->getKnownExecutionCount() * 100 <
++            HottestCount * opts::JTDispatchClusterMinPercent)
++      continue;
++
++    std::vector<std::pair<uint64_t, BinaryBasicBlock *>> Succs;
++    for (BinaryBasicBlock *SuccBB : Dispatch->successors()) {
++      const auto &BI = Dispatch->getBranchInfo(*SuccBB);
++      if (BI.Count == BinaryBasicBlock::COUNT_NO_PROFILE)
++        continue;
++      Succs.emplace_back(BI.Count, SuccBB);
++    }
++    if (Succs.size() < 2)
++      continue;
++    llvm::sort(Succs, [](const auto &A, const auto &B) {
++      return A.first > B.first;
++    });
++
++    unsigned Limit = opts::JTDispatchClusterMax;
++    if (!Limit || Limit > Succs.size())
++      Limit = Succs.size();
++
++    DenseSet<BinaryBasicBlock *> ClusterSet;
++    for (unsigned I = 0; I < Limit; ++I) {
++      BinaryBasicBlock *BB = Succs[I].second;
++      if (!Claimed.count(BB))
++        ClusterSet.insert(BB);
++    }
++    if (ClusterSet.size() < 2)
++      continue;
++
++    // Grow each target along its dominant fall-through edges so that a case
++    // body stays with the code it naturally falls into.
++    SmallVector<BinaryBasicBlock *, 16> Worklist(ClusterSet.begin(),
++                                                 ClusterSet.end());
++    const unsigned MaxBlocks = opts::JTDispatchClusterMaxBlocks;
++    while (!Worklist.empty() && ClusterSet.size() < MaxBlocks) {
++      BinaryBasicBlock *BB = Worklist.pop_back_val();
++      const uint64_t Count = BB->getKnownExecutionCount();
++      if (!Count)
++        continue;
++      for (BinaryBasicBlock *SuccBB : BB->successors()) {
++        if (ClusterSet.count(SuccBB) || Claimed.count(SuccBB) ||
++            SuccBB->hasJumpTable())
++          continue;
++        const auto &BI = BB->getBranchInfo(*SuccBB);
++        if (BI.Count == BinaryBasicBlock::COUNT_NO_PROFILE)
++          continue;
++        if (BI.Count * 2 < Count)
++          continue;
++        ClusterSet.insert(SuccBB);
++        Worklist.push_back(SuccBB);
++      }
++    }
++
++    // Gate: do not move blocks whose dominant successor stays outside the
++    // cluster, as that would break the fall-through chain ExtTSP built.
++    uint64_t BlocksWithExternalHotEdge = 0;
++    for (BinaryBasicBlock *BB : ClusterSet) {
++      const uint64_t Count = BB->getKnownExecutionCount();
++      if (!Count)
++        continue;
++      for (BinaryBasicBlock *SuccBB : BB->successors()) {
++        const auto &BI = BB->getBranchInfo(*SuccBB);
++        if (BI.Count == BinaryBasicBlock::COUNT_NO_PROFILE)
++          continue;
++        if (BI.Count * 2 < Count)
++          continue;
++        if (ClusterSet.count(SuccBB) || SuccBB->hasJumpTable())
++          continue;
++        ++BlocksWithExternalHotEdge;
++        break;
++      }
++    }
++    const uint64_t MaxExternalBlocks =
++        ClusterSet.size() * opts::JTDispatchClusterMaxExternal / 100;
++    if (BlocksWithExternalHotEdge > MaxExternalBlocks)
++      continue;
++
++    ClusterTy Cluster;
++    Cluster.Dispatch = Dispatch;
++    for (BinaryBasicBlock *BB : Order)
++      if (ClusterSet.count(BB))
++        Cluster.Blocks.push_back(BB);
++    if (Cluster.Blocks.empty())
++      continue;
++
++    Claimed.insert(ClusterSet.begin(), ClusterSet.end());
++    Clusters.push_back(std::move(Cluster));
++  }
++
++  if (Clusters.empty())
++    return;
++
++  DenseMap<BinaryBasicBlock *, const ClusterTy *> DispatchToCluster;
++  for (const ClusterTy &C : Clusters)
++    DispatchToCluster[C.Dispatch] = &C;
++
++  BasicBlockOrder NewOrder;
++  NewOrder.reserve(Order.size());
++  for (BinaryBasicBlock *BB : Order) {
++    if (Claimed.count(BB))
++      continue;
++    NewOrder.push_back(BB);
++    auto It = DispatchToCluster.find(BB);
++    if (It != DispatchToCluster.end())
++      NewOrder.insert(NewOrder.end(), It->second->Blocks.begin(),
++                      It->second->Blocks.end());
++  }
++  Order = std::move(NewOrder);
+ }
+ 
+ void OptimizeReorderAlgorithm::reorderBasicBlocks(
