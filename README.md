@@ -12,23 +12,60 @@ LLVM BOLT 课程项目提交包。
 
 | 路径 | 内容 |
 |---|---|
-| `patch-jt-dispatch-clustering.patch` | 代码改动（相对 mainline commit 8932712d，162 行，单文件） |
+| `patch-jt-dispatch-clustering.patch` | 代码改动（相对 mainline commit 8932712d，227 行：`ReorderAlgorithm.cpp` + lit 测试） |
 | `设计文档-JT派发聚簇.docx` | 设计文档（问题 / 设计 / 实现 / 实验 / 局限性） |
 | `design-doc.md` | 设计文档 Markdown 源 |
 | `docker/` | Docker 构建上下文：`llvm-bolt`、四个测试负载与 profile、实验脚本 |
 | `docker/README.md` | 镜像内说明与宿主机构建方式 |
+| `bolt-jt-clustering-image.tar.gz` | 预构建镜像（Release 附件，58 MB） |
 
-## 快速验证
+## 快速开始
+
+### 方式一：直接加载预构建镜像（推荐，无需联网拉基础镜像）
+
+```bash
+# 从 Release 下载镜像包（约 58 MB）
+# https://github.com/wsm1122/System-Optimization-Project-I/releases
+gunzip -c bolt-jt-clustering-image.tar.gz | docker load
+docker run --rm bolt-jt-clustering                  # 每负载 15 轮，约 5 分钟
+docker run --rm -e ROUNDS=30 bolt-jt-clustering     # 30 轮，结果更稳
+docker run --rm -e CPU=4 bolt-jt-clustering         # 绑定到 4 号核
+```
+
+镜像内已包含 `llvm-bolt`、`llvm-profdata`、四个测试负载与 profile、以及一键脚本，
+运行时不需要联网。
+
+### 方式二：从 Dockerfile 构建
 
 ```bash
 cd docker
 docker build -t bolt-jt-clustering -f Dockerfile .
-docker run --rm bolt-jt-clustering                  # 每负载 15 轮
-docker run --rm -e ROUNDS=30 bolt-jt-clustering     # 30 轮，更稳
+docker run --rm bolt-jt-clustering
 ```
 
-脚本会自动完成：用原版 BOLT 重写 → 用带聚簇选项重写 → 校验两者输出与原程序一致 →
-交替计时 → 输出中位数比值。`ratio < 1` 表示聚簇更快。
+> 构建需要能拉取基础镜像（`dockerproxy.net/library/ubuntu:22.04`）；
+> 若网络受限，请用方式一。
+
+### 脚本会做什么
+
+对每个负载（vm2 / lua / sqlite3 / zstd）依次：
+
+1. 用**原版 BOLT** 重写 → `ctl`
+2. 用**带 `-jt-dispatch-clustering` 的 BOLT** 重写 → `jtc`
+3. 校验「原程序 / ctl / jtc」三者输出**逐字节一致**，不一致即判失败
+4. 交替执行 15 轮（奇偶轮交换顺序），输出中位数与比值
+
+输出示例：
+
+```
+workload   ctl(ms)    jtc(ms)    ratio
+vm2        758        751        0.9908
+lua        2715       2723       1.0029
+sqlite3    699        700        1.0014
+zstd       297        292        0.9832
+```
+
+`ratio < 1` 表示开启聚簇后更快。
 
 ## 结果摘要（宿主 30 轮，同会话，关闭 ASLR，绑核）
 
