@@ -1,8 +1,8 @@
 diff --git a/bolt/lib/Passes/ReorderAlgorithm.cpp b/bolt/lib/Passes/ReorderAlgorithm.cpp
-index eb6cfab..25b6580 100644
+index eb6cfab..0821562 100644
 --- a/bolt/lib/Passes/ReorderAlgorithm.cpp
 +++ b/bolt/lib/Passes/ReorderAlgorithm.cpp
-@@ -42,6 +42,35 @@ static cl::opt<unsigned> ColdThreshold(
+@@ -42,6 +42,41 @@ static cl::opt<unsigned> ColdThreshold(
  static cl::opt<bool> PrintClusters("print-clusters", cl::desc("print clusters"),
                                     cl::Hidden, cl::cat(BoltOptCategory));
  
@@ -11,6 +11,12 @@ index eb6cfab..25b6580 100644
 +    cl::desc("cluster targets of jump table dispatches to improve i-cache "
 +             "locality of interpreter-style dispatch loops"),
 +    cl::init(false), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> JTDispatchClusterMinTargets(
++    "jt-dispatch-cluster-min-targets",
++    cl::desc("skip dispatch tables with fewer than this many hot targets; "
++             "small switches are left to ext-tsp"),
++    cl::init(32), cl::cat(BoltOptCategory));
 +
 +static cl::opt<unsigned> JTDispatchClusterMaxBlocks(
 +    "jt-dispatch-cluster-max-blocks",
@@ -38,7 +44,7 @@ index eb6cfab..25b6580 100644
  cl::opt<uint32_t> RandomSeed("bolt-seed", cl::desc("seed for randomization"),
                               cl::init(42), cl::Hidden,
                               cl::cat(BoltOptCategory));
-@@ -553,6 +582,139 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
+@@ -553,6 +588,140 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
    Order.reserve(BF.getLayout().block_size());
    for (uint64_t R : Result)
      Order.push_back(OrigOrder[R]);
@@ -77,7 +83,8 @@ index eb6cfab..25b6580 100644
 +        continue;
 +      Succs.emplace_back(BI.Count, SuccBB);
 +    }
-+    if (Succs.size() < 2)
++    if (Succs.size() < 2 ||
++        Succs.size() < opts::JTDispatchClusterMinTargets)
 +      continue;
 +    llvm::sort(Succs, [](const auto &A, const auto &B) {
 +      return A.first > B.first;

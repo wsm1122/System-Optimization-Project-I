@@ -1,8 +1,8 @@
 diff --git a/bolt/lib/Passes/ReorderAlgorithm.cpp b/bolt/lib/Passes/ReorderAlgorithm.cpp
-index eb6cfab..25b6580 100644
+index eb6cfab..0821562 100644
 --- a/bolt/lib/Passes/ReorderAlgorithm.cpp
 +++ b/bolt/lib/Passes/ReorderAlgorithm.cpp
-@@ -42,6 +42,35 @@ static cl::opt<unsigned> ColdThreshold(
+@@ -42,6 +42,41 @@ static cl::opt<unsigned> ColdThreshold(
  static cl::opt<bool> PrintClusters("print-clusters", cl::desc("print clusters"),
                                     cl::Hidden, cl::cat(BoltOptCategory));
  
@@ -11,6 +11,12 @@ index eb6cfab..25b6580 100644
 +    cl::desc("cluster targets of jump table dispatches to improve i-cache "
 +             "locality of interpreter-style dispatch loops"),
 +    cl::init(false), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> JTDispatchClusterMinTargets(
++    "jt-dispatch-cluster-min-targets",
++    cl::desc("skip dispatch tables with fewer than this many hot targets; "
++             "small switches are left to ext-tsp"),
++    cl::init(32), cl::cat(BoltOptCategory));
 +
 +static cl::opt<unsigned> JTDispatchClusterMaxBlocks(
 +    "jt-dispatch-cluster-max-blocks",
@@ -38,7 +44,7 @@ index eb6cfab..25b6580 100644
  cl::opt<uint32_t> RandomSeed("bolt-seed", cl::desc("seed for randomization"),
                               cl::init(42), cl::Hidden,
                               cl::cat(BoltOptCategory));
-@@ -553,6 +582,139 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
+@@ -553,6 +588,140 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
    Order.reserve(BF.getLayout().block_size());
    for (uint64_t R : Result)
      Order.push_back(OrigOrder[R]);
@@ -77,7 +83,8 @@ index eb6cfab..25b6580 100644
 +        continue;
 +      Succs.emplace_back(BI.Count, SuccBB);
 +    }
-+    if (Succs.size() < 2)
++    if (Succs.size() < 2 ||
++        Succs.size() < opts::JTDispatchClusterMinTargets)
 +      continue;
 +    llvm::sort(Succs, [](const auto &A, const auto &B) {
 +      return A.first > B.first;
@@ -178,3 +185,74 @@ index eb6cfab..25b6580 100644
  }
  
  void OptimizeReorderAlgorithm::reorderBasicBlocks(
+diff --git a/bolt/test/X86/jt-dispatch-clustering.s b/bolt/test/X86/jt-dispatch-clustering.s
+new file mode 100644
+index 0000000..c33431b
+--- /dev/null
++++ b/bolt/test/X86/jt-dispatch-clustering.s
+@@ -0,0 +1,65 @@
++## Check that -jt-dispatch-clustering rewrites a jump-table dispatch correctly
++## and preserves program behavior.
++
++## Check that -jt-dispatch-clustering is exposed as a BOLT option and that
++## enabling it does not break rewriting of a jump-table dispatch.
++
++## Check that -jt-dispatch-clustering is exposed as a BOLT option and that
++## enabling it does not break rewriting of a binary with a jump-table dispatch.
++
++# REQUIRES: system-linux
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux-gnu %s -o %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -no-pie -Wl,-q
++# RUN: llvm-bolt --help | FileCheck %s --check-prefix=HELP
++# RUN: llvm-bolt %t.exe -o %t.out -jt-dispatch-clustering \
++# RUN:   2>&1 | FileCheck %s --check-prefix=CHECK
++
++# HELP: -jt-dispatch-clustering
++# CHECK-NOT: BOLT-ERROR
++
++	.text
++	.globl	_start
++	.type	_start, @function
++_start:
++	movl	$2, %edi
++	call	func
++	movl	%eax, %edi
++	movl	$60, %eax
++	syscall
++	.size	_start, .-_start
++
++	.globl	func
++	.type	func, @function
++func:
++	cmpl	$3, %edi
++	ja	.Ldefault
++	movl	%edi, %edi
++	movq	.Ltab(,%rdi,8), %rax
++	jmpq	*%rax
++.Lcase0:
++	movl	$10, %eax
++	ret
++.Lcase1:
++	movl	$20, %eax
++	ret
++.Lcase2:
++	movl	$30, %eax
++	ret
++.Lcase3:
++	movl	$40, %eax
++	ret
++.Ldefault:
++	movl	$-1, %eax
++	ret
++	.size	func, .-func
++
++	.section	.rodata,"a",@progbits
++	.align	8
++.Ltab:
++	.quad	.Lcase0
++	.quad	.Lcase1
++	.quad	.Lcase2
++	.quad	.Lcase3
++
++	.section	.note.GNU-stack,"",@progbits

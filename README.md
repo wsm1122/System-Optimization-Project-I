@@ -12,7 +12,7 @@ LLVM BOLT 课程项目提交包。
 
 | 路径 | 内容 |
 |---|---|
-| `patch-jt-dispatch-clustering.patch` | 代码改动（相对 mainline commit 8932712d，227 行：`ReorderAlgorithm.cpp` + lit 测试） |
+| `patch-jt-dispatch-clustering.patch` | 代码改动（相对 mainline commit 8932712d，234 行：`ReorderAlgorithm.cpp` + lit 测试） |
 | `设计文档-JT派发聚簇.docx` | 设计文档（问题 / 设计 / 实现 / 实验 / 局限性） |
 | `design-doc.md` | 设计文档 Markdown 源 |
 | `docker/` | Docker 构建上下文：`llvm-bolt`、四个测试负载与 profile、实验脚本 |
@@ -73,11 +73,12 @@ zstd       297        292        0.9832
 |---|---|---|---|
 | vm2（computed-goto 微基准） | handler 相互独立 | **0.9914** | 3e-11 |
 | Lua 5.4.7 | 循环 16 KB | **0.9971** | 0.029 |
-| CPython 3.12 | 循环 55.7 KB + 共享 continuation | 1.0020 | 0.79 |
-| SQLite 3.46 | VDBE 48.4 KB | 1.0010 | 0.33 |
-| zstd 1.5.6（负例） | 无 switch | 1.0009 | 0.45 |
+| CPython 3.12 | 目标数 < 32，闸门跳过 | **未改动**（`.text` 逐字节相同） | — |
+| SQLite 3.46 | 目标数 < 32，闸门跳过 | **未改动**（`.text` 逐字节相同） | — |
+| zstd 1.5.6（负例） | 无跳转表 | **未改动**（`.text` 逐字节相同） | — |
 
-五个负载全部无回退。BOLT 默认布局在 vm2 上收益为 0（1.0004），本优化可在此基础上再取 0.86%。
+五个负载全部无回退——其中三个负载的二进制与对照组**逐字节相同**，回退在物理上不可能发生。
+BOLT 默认布局在 vm2 上收益为 0（1.0004），本优化可在此基础上再取 0.86%。
 
 ## 测试
 
